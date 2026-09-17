@@ -203,6 +203,43 @@ type SendMessageRequest struct {
 	MediaPath string `json:"media_path,omitempty"`
 }
 
+// MarkReadRequest represents the request body for the mark read API
+type MarkReadRequest struct {
+	ChatJID    string   `json:"chat_jid"`
+	MessageIDs []string `json:"message_ids"`
+	Sender     string   `json:"sender,omitempty"`
+}
+
+// markRead sends one read receipt for messages in a chat. WhatsApp shows blue ticks unless
+// read receipts are off in the privacy settings, in which case whatsmeow only syncs the read
+// state to Bogdan's own devices. In a group every ID must come from the given sender.
+func markRead(client *whatsmeow.Client, chatJID string, messageIDs []string, sender string) (bool, string) {
+	if !client.IsConnected() {
+		return false, "Not connected to WhatsApp"
+	}
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return false, fmt.Sprintf("Invalid chat JID: %v", err)
+	}
+	// ParseJID accepts almost any string, so check the parts before a receipt goes out.
+	if chat.User == "" || (chat.Server != types.DefaultUserServer && chat.Server != types.HiddenUserServer && chat.Server != types.GroupServer) {
+		return false, fmt.Sprintf("Unsupported chat JID: %s", chatJID)
+	}
+	var senderJID types.JID
+	if sender != "" {
+		senderJID, err = types.ParseJID(sender)
+		if err != nil || senderJID.User == "" || (senderJID.Server != types.DefaultUserServer && senderJID.Server != types.HiddenUserServer) {
+			return false, fmt.Sprintf("Invalid sender JID: %s", sender)
+		}
+	} else if chat.Server == types.GroupServer {
+		return false, "Sender is required in group chats"
+	}
+	if err := client.MarkRead(context.Background(), messageIDs, time.Now(), chat, senderJID); err != nil {
+		return false, fmt.Sprintf("Error marking messages read: %v", err)
+	}
+	return true, fmt.Sprintf("Marked %d message(s) read in %s", len(messageIDs), chatJID)
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
@@ -809,6 +846,40 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
 			Filename: filename,
 			Path:     path,
+		})
+	})
+
+	// Handler for marking messages as read
+	http.HandleFunc("/api/mark_read", func(w http.ResponseWriter, r *http.Request) {
+		// Only allow POST requests
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// Parse the request body
+		var req MarkReadRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+
+		// Validate request
+		if req.ChatJID == "" || len(req.MessageIDs) == 0 {
+			http.Error(w, "Chat JID and message IDs are required", http.StatusBadRequest)
+			return
+		}
+
+		success, message := markRead(client, req.ChatJID, req.MessageIDs, req.Sender)
+		fmt.Println("Mark read", success, message)
+
+		w.Header().Set("Content-Type", "application/json")
+		if !success {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		json.NewEncoder(w).Encode(SendMessageResponse{
+			Success: success,
+			Message: message,
 		})
 	})
 
